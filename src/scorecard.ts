@@ -1,5 +1,7 @@
 import { canonicalize } from './canonical.ts';
 import { SealedLoopError } from './errors.ts';
+import { identityOf, requireHuman } from './identity.ts';
+import type { ActorRef } from './identity.ts';
 import { NOT_ASSESSED } from './rating.ts';
 import type { Rating } from './rating.ts';
 import type { Competency, Rubric } from './rubric.ts';
@@ -17,6 +19,12 @@ export interface EvidenceNote {
   readonly digest: string;
 }
 
+export interface AssistantNote {
+  readonly digest: string;
+  readonly draftedBy: string;
+  readonly confirmedBy: string | null;
+}
+
 export interface ResolvedRating {
   readonly competencyId: string;
   readonly rating: Rating;
@@ -32,6 +40,7 @@ export interface Scorecard {
   readonly revealedAt: string | null;
   readonly ratings: Readonly<Record<string, Rating>>;
   readonly evidence: readonly EvidenceNote[];
+  readonly assistantDrafted: readonly AssistantNote[];
   readonly texts: Readonly<Record<string, string>>;
 }
 
@@ -52,6 +61,7 @@ export function draftScorecard(rubric: Rubric, identity: ScorecardIdentity): Sco
     revealedAt: null,
     ratings: {},
     evidence: [],
+    assistantDrafted: [],
     texts: {},
   });
 }
@@ -81,7 +91,12 @@ export function setRating(card: Scorecard, competencyId: string, rating: Rating)
   });
 }
 
-export function addEvidence(card: Scorecard, competencyId: string, text: string): Scorecard {
+export function addEvidence(
+  card: Scorecard,
+  competencyId: string,
+  text: string,
+  by?: ActorRef,
+): Scorecard {
   checkOpen(card);
   const competency = requireCompetency(card.rubric, competencyId);
   if (typeof text !== 'string') {
@@ -90,10 +105,46 @@ export function addEvidence(card: Scorecard, competencyId: string, text: string)
   const written = text.normalize('NFC');
   const digest = digestOf(written);
   const note: EvidenceNote = { competencyId: competency.id, digest };
+  const author = by === undefined ? null : identityOf(by, 'by', 'INVALID_EVIDENCE');
+  const drafted =
+    author === null ||
+    author.kind !== 'assistant' ||
+    card.assistantDrafted.some((filed) => filed.digest === digest)
+      ? card.assistantDrafted
+      : [...card.assistantDrafted, { digest, draftedBy: author.id, confirmedBy: null }];
   return freezeCard({
     ...card,
     evidence: [...card.evidence, note],
+    assistantDrafted: drafted,
     texts: { ...card.texts, [digest]: written },
+  });
+}
+
+export function confirmNote(card: Scorecard, digest: string, by: ActorRef): Scorecard {
+  checkOpen(card);
+  const id = requireHuman(by, 'confirming a note', 'by', 'INVALID_CONFIRMATION');
+  if (id !== card.interviewerId) {
+    throw new SealedLoopError(
+      'NOT_AUTHOR',
+      `${id} is not the author of the card ${card.interviewerId} is writing for ${card.candidateRef}`,
+    );
+  }
+  const key = typeof digest === 'string' ? digest.normalize('NFC') : '';
+  const note = card.assistantDrafted.find((filed) => filed.digest === key);
+  if (note === undefined) {
+    throw new SealedLoopError(
+      'UNKNOWN_NOTE',
+      `no assistant-drafted note on this card carries the digest ${display(digest)}`,
+    );
+  }
+  if (note.confirmedBy !== null) {
+    return card;
+  }
+  return freezeCard({
+    ...card,
+    assistantDrafted: card.assistantDrafted.map((filed) =>
+      filed.digest === key ? { ...filed, confirmedBy: id } : filed,
+    ),
   });
 }
 
@@ -115,6 +166,9 @@ export function checkSubmittable(
   resolve: TextResolver = (digest) => readDraftText(card, digest),
 ): void {
   const minChars = card.rubric.minEvidenceChars;
+  const pending = new Set(
+    card.assistantDrafted.filter((note) => note.confirmedBy === null).map((note) => note.digest),
+  );
   for (const competency of card.rubric.competencies) {
     const rating = card.ratings[competency.id];
     if (rating === undefined) {
@@ -127,8 +181,10 @@ export function checkSubmittable(
     if (edge === null) {
       continue;
     }
-    const filed = card.evidence
-      .filter((note) => note.competencyId === competency.id)
+    const notes = card.evidence.filter((note) => note.competencyId === competency.id);
+    const unconfirmed = notes.some((note) => pending.has(note.digest));
+    const filed = notes
+      .filter((note) => !pending.has(note.digest))
       .map((note) => resolve(note.digest));
     const backed = filed.some(
       (read) => read.status === 'PRESENT' && countChars(read.text) >= minChars,
@@ -138,9 +194,7 @@ export function checkSubmittable(
     }
     throw new SealedLoopError(
       'EVIDENCE_REQUIRED',
-      filed.some((read) => read.status === 'ERASED')
-        ? `${competency.id} rests on the ${edge} anchor ${rating} and the evidence note behind it has been erased`
-        : `${competency.id} rests on the ${edge} anchor ${rating} with no evidence note of ${minChars} characters or more`,
+      unbacked(competency, rating, edge, filed, unconfirmed, minChars),
     );
   }
 }
@@ -160,6 +214,24 @@ export function anchorPosition(rating: Rating, competency?: Competency): number 
     throw new SealedLoopError('OFF_SCALE', `${display(rating)} is not an anchor of ${competency.id}`);
   }
   return anchor.level;
+}
+
+function unbacked(
+  competency: Competency,
+  rating: Rating,
+  edge: string,
+  filed: readonly TextRead[],
+  unconfirmed: boolean,
+  minChars: number,
+): string {
+  const rests = `${competency.id} rests on the ${edge} anchor ${rating}`;
+  if (filed.some((read) => read.status === 'ERASED')) {
+    return `${rests} and the evidence note behind it has been erased`;
+  }
+  if (unconfirmed) {
+    return `${rests} and the note behind it is an assistant draft its author has not confirmed`;
+  }
+  return `${rests} with no evidence note of ${minChars} characters or more`;
 }
 
 function checkOpen(card: Scorecard): void {
@@ -216,5 +288,9 @@ function freezeCard(card: Scorecard): Scorecard {
     Object.freeze(note);
   }
   Object.freeze(card.evidence);
+  for (const note of card.assistantDrafted) {
+    Object.freeze(note);
+  }
+  Object.freeze(card.assistantDrafted);
   return Object.freeze(card);
 }

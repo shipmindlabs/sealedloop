@@ -6,6 +6,8 @@ import { NOT_ASSESSED } from './rating.ts';
 
 export const DEFAULT_MIN_EVIDENCE_CHARS = 80;
 
+export const DEFAULT_MIN_REASON_CHARS = 40;
+
 export interface AnchorLevel {
   readonly id: string;
   readonly level: number;
@@ -18,12 +20,14 @@ export interface Competency {
   readonly mustHave: boolean;
   readonly anchors: readonly AnchorLevel[];
   readonly bar: number;
+  readonly veto: string | null;
 }
 
 export interface Rubric {
   readonly role: string;
   readonly parent: string | null;
   readonly minEvidenceChars: number;
+  readonly minReasonChars: number;
   readonly competencies: readonly Competency[];
   readonly rubricHash: string;
 }
@@ -40,12 +44,14 @@ export interface CompetencyInput {
   readonly mustHave: boolean;
   readonly anchors: readonly AnchorLevelInput[];
   readonly bar: number;
+  readonly veto?: string;
 }
 
 export interface RubricInput {
   readonly role: string;
   readonly competencies: readonly CompetencyInput[];
   readonly minEvidenceChars?: number;
+  readonly minReasonChars?: number;
   readonly parent?: string | null;
 }
 
@@ -53,6 +59,7 @@ export interface RubricRevision {
   readonly role?: string;
   readonly competencies?: readonly CompetencyInput[];
   readonly minEvidenceChars?: number;
+  readonly minReasonChars?: number;
 }
 
 export interface RubricBound {
@@ -64,6 +71,7 @@ export function createRubric(input: RubricInput): Rubric {
     input.role,
     input.competencies,
     input.minEvidenceChars ?? DEFAULT_MIN_EVIDENCE_CHARS,
+    input.minReasonChars ?? DEFAULT_MIN_REASON_CHARS,
     input.parent ?? null,
   );
 }
@@ -73,6 +81,7 @@ export function reviseRubric(rubric: Rubric, changes: RubricRevision = {}): Rubr
     changes.role ?? rubric.role,
     changes.competencies ?? rubric.competencies,
     changes.minEvidenceChars ?? rubric.minEvidenceChars,
+    changes.minReasonChars ?? rubric.minReasonChars,
     rubric.rubricHash,
   );
 }
@@ -86,10 +95,7 @@ export function assertSameRubric(cards: readonly RubricBound[]): string {
     const card = cards[index] as RubricBound | undefined;
     const hash = card?.rubricHash;
     if (typeof hash !== 'string' || hash === '') {
-      throw new SealedLoopError(
-        'MISSING_RUBRIC_HASH',
-        `cards[${index}] carries no rubricHash`,
-      );
+      throw new SealedLoopError('MISSING_RUBRIC_HASH', `cards[${index}] carries no rubricHash`);
     }
     if (agreed === '') {
       agreed = hash;
@@ -107,12 +113,14 @@ function build(
   role: unknown,
   competencies: unknown,
   minEvidenceChars: unknown,
+  minReasonChars: unknown,
   parent: string | null,
 ): Rubric {
   const body = {
     role: requireText(role, 'role'),
     parent: parent === null ? null : requireText(parent, 'parent'),
     minEvidenceChars: requireCount(minEvidenceChars, 'minEvidenceChars'),
+    minReasonChars: requireCount(minReasonChars, 'minReasonChars'),
     competencies: buildCompetencies(competencies),
   };
   const rubricHash = createHash('sha256').update(canonicalize(body), 'utf8').digest('hex');
@@ -142,9 +150,23 @@ function buildCompetencies(value: unknown): Competency[] {
     if (typeof bar !== 'number' || !anchors.some((anchor) => anchor.level === bar)) {
       throw new SealedLoopError('INVALID_RUBRIC', `${where}.bar must name one of the anchor levels`);
     }
-    competencies.push({ id, mustHave: raw.mustHave, anchors, bar });
+    competencies.push({ id, mustHave: raw.mustHave, anchors, bar, veto: buildVeto(raw.veto, anchors, where) });
   }
   return competencies;
+}
+
+function buildVeto(value: unknown, anchors: readonly AnchorLevel[], where: string): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const id = requireText(value, `${where}.veto`);
+  if (!anchors.some((anchor) => anchor.id === id)) {
+    throw new SealedLoopError(
+      'INVALID_RUBRIC',
+      `${where}.veto must name one of the anchors of ${where}`,
+    );
+  }
+  return id;
 }
 
 function buildAnchors(value: unknown, where: string): AnchorLevel[] {

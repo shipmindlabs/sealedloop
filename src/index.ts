@@ -2,6 +2,8 @@ export { canonicalize } from './canonical.ts';
 export { SALT_BYTES, commitmentOf, verifyChain } from './chain.ts';
 export type { ChainCheck, ChainEntry } from './chain.ts';
 export { SealedLoopError } from './errors.ts';
+export { identityOf } from './identity.ts';
+export type { ActorRef, Identity, IdentityKind } from './identity.ts';
 export { Loop } from './loop.ts';
 export type {
   AmendRequest,
@@ -41,6 +43,7 @@ export { NOT_ASSESSED } from './rating.ts';
 export type { Rating } from './rating.ts';
 export {
   DEFAULT_MIN_EVIDENCE_CHARS,
+  DEFAULT_MIN_REASON_CHARS,
   assertSameRubric,
   createRubric,
   reviseRubric,
@@ -59,11 +62,17 @@ export {
   addEvidence,
   anchorPosition,
   checkSubmittable,
+  confirmNote,
   draftScorecard,
   readDraftText,
   setRating,
 } from './scorecard.ts';
-export type { EvidenceNote, Scorecard, ScorecardIdentity } from './scorecard.ts';
+export type {
+  AssistantNote,
+  EvidenceNote,
+  Scorecard,
+  ScorecardIdentity,
+} from './scorecard.ts';
 export { MemoryStore } from './store.ts';
 export type {
   Amendment,
