@@ -1,10 +1,13 @@
 import type { ChainEntry } from './chain.ts';
+import type { RuleStatus } from './outcome.ts';
 import type { Rating } from './rating.ts';
 import type { Scorecard } from './scorecard.ts';
 import { erasedText, missingText, presentText } from './vault.ts';
 import type { TextRead, Tombstone } from './vault.ts';
 
 export type Resolution = 'meets-bar' | 'below-bar';
+
+export type DecisionKind = 'hire' | 'no-hire';
 
 export interface Assignment {
   readonly candidateRef: string;
@@ -52,6 +55,25 @@ export interface Arbitration {
   readonly seq: number;
 }
 
+export interface VetoOverride {
+  readonly candidateRef: string;
+  readonly cardId: string;
+  readonly competencyId: string;
+  readonly by: string;
+  readonly reasonDigest: string;
+  readonly seq: number;
+}
+
+export interface Decision {
+  readonly candidateRef: string;
+  readonly by: string;
+  readonly decision: DecisionKind;
+  readonly reasonDigest: string | null;
+  readonly departed: boolean;
+  readonly ruleStatus: RuleStatus;
+  readonly seq: number;
+}
+
 export interface Retention {
   readonly candidateRef: string;
   readonly until: string;
@@ -76,6 +98,10 @@ export interface Store {
   writeAmendment(amendment: Amendment): void;
   readArbitrations(candidateRef: string): readonly Arbitration[];
   writeArbitration(arbitration: Arbitration): void;
+  readVetoOverrides(candidateRef: string): readonly VetoOverride[];
+  writeVetoOverride(override: VetoOverride): void;
+  readDecision(candidateRef: string): Decision | undefined;
+  writeDecision(decision: Decision): void;
   readText(candidateRef: string, digest: string): TextRead;
   // A digest already in the vault keeps the record it has, so a tombstone never reopens.
   writeText(candidateRef: string, digest: string, text: string): void;
@@ -95,6 +121,8 @@ export class MemoryStore implements Store {
   readonly #reveals = new Map<string, Reveal>();
   readonly #amendments = new Map<string, Amendment[]>();
   readonly #arbitrations = new Map<string, Arbitration[]>();
+  readonly #overrides = new Map<string, VetoOverride[]>();
+  readonly #decisions = new Map<string, Decision>();
   readonly #texts = new Map<string, Map<string, TextRead>>();
   readonly #retentions = new Map<string, Retention>();
 
@@ -168,6 +196,25 @@ export class MemoryStore implements Store {
 
   writeArbitration(arbitration: Arbitration): void {
     append(this.#arbitrations, arbitration.candidateRef, arbitration);
+  }
+
+  readVetoOverrides(candidateRef: string): readonly VetoOverride[] {
+    return [...(this.#overrides.get(candidateRef) ?? [])];
+  }
+
+  writeVetoOverride(override: VetoOverride): void {
+    append(this.#overrides, override.candidateRef, override);
+  }
+
+  readDecision(candidateRef: string): Decision | undefined {
+    return this.#decisions.get(candidateRef);
+  }
+
+  writeDecision(decision: Decision): void {
+    if (this.#decisions.has(decision.candidateRef)) {
+      return;
+    }
+    this.#decisions.set(decision.candidateRef, decision);
   }
 
   readText(candidateRef: string, digest: string): TextRead {
