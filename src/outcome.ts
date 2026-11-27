@@ -5,7 +5,7 @@ import { assertSameRubric } from './rubric.ts';
 import type { Competency } from './rubric.ts';
 import { anchorPosition } from './scorecard.ts';
 import type { Scorecard } from './scorecard.ts';
-import type { Arbitration, Resolution } from './store.ts';
+import type { Arbitration, Resolution, VetoOverride } from './store.ts';
 
 export const MIN_RATINGS_PER_MUST_HAVE = 2;
 
@@ -16,6 +16,8 @@ export type RuleStatus = 'meets-rule' | 'below-rule' | 'blocked';
 export type GateStatus = 'meets-bar' | 'below-bar' | 'blocked';
 
 export type BlockedReason = 'UNASSESSED_MUST_HAVE' | 'PANEL_TOO_SMALL' | 'ARBITRATION_REQUIRED';
+
+export type GateReason = BlockedReason | 'UNRESOLVED_VETO';
 
 export interface RatingTrace {
   readonly interviewerId: string;
@@ -32,6 +34,24 @@ export interface ArbitrationTrace {
   readonly seq: number;
 }
 
+export interface OverrideTrace {
+  readonly by: string;
+  readonly reasonDigest: string;
+  readonly seq: number;
+}
+
+export interface VetoRaise {
+  readonly interviewerId: string;
+  readonly cardId: string;
+  readonly override: OverrideTrace | null;
+}
+
+export interface VetoTrace {
+  readonly anchor: string;
+  readonly raised: readonly VetoRaise[];
+  readonly resolved: boolean;
+}
+
 export interface CompetencyTrace {
   readonly competencyId: string;
   readonly mustHave: boolean;
@@ -42,11 +62,12 @@ export interface CompetencyTrace {
   readonly counted: readonly number[];
   readonly notAssessedBy: readonly string[];
   readonly ratings: readonly RatingTrace[];
+  readonly veto: VetoTrace | null;
 }
 
 export interface GateTrace extends CompetencyTrace {
   readonly status: GateStatus;
-  readonly reason: BlockedReason | null;
+  readonly reason: GateReason | null;
   readonly arbitration: ArbitrationTrace | null;
 }
 
@@ -79,11 +100,14 @@ export function evaluateRule(loop: Loop, candidateRef: string): RuleOutcome {
   const ref = cards[0]?.candidateRef ?? candidateRef.normalize('NFC');
   const moved = movedLevels(loop, ref);
   const settled = settledGates(loop, ref);
+  const overridden = overriddenVetoes(loop, ref);
   const current = new Map(cards.map((card) => [card.cardId, loop.currentRatings(card.cardId)]));
+  const traces: CompetencyTrace[] = [];
   const gates: GateTrace[] = [];
   const observed: CompetencyTrace[] = [];
   for (const competency of cards[0]?.rubric.competencies ?? []) {
-    const trace = traceOf(competency, cards, current, moved);
+    const trace = traceOf(competency, cards, current, moved, overridden);
+    traces.push(trace);
     if (competency.mustHave) {
       gates.push(judge(trace, settled.get(trace.competencyId)));
     } else {
@@ -100,13 +124,20 @@ export function evaluateRule(loop: Loop, candidateRef: string): RuleOutcome {
   };
   const outcome: RuleOutcome = {
     candidateRef: ref,
-    status: statusOf(cards, gates),
+    status: statusOf(cards, traces, gates),
     trace: Object.freeze(trace),
   };
   return Object.freeze(outcome);
 }
 
-function statusOf(cards: readonly Scorecard[], gates: readonly GateTrace[]): RuleStatus {
+function statusOf(
+  cards: readonly Scorecard[],
+  traces: readonly CompetencyTrace[],
+  gates: readonly GateTrace[],
+): RuleStatus {
+  if (traces.some((trace) => trace.veto !== null && !trace.veto.resolved)) {
+    return 'below-rule';
+  }
   if (cards.length === 0 || gates.some((gate) => gate.status === 'blocked')) {
     return 'blocked';
   }
@@ -114,6 +145,15 @@ function statusOf(cards: readonly Scorecard[], gates: readonly GateTrace[]): Rul
 }
 
 function judge(trace: CompetencyTrace, arbitration: Arbitration | undefined): GateTrace {
+  if (trace.veto !== null && !trace.veto.resolved) {
+    const vetoed: GateTrace = {
+      ...trace,
+      status: 'below-bar',
+      reason: 'UNRESOLVED_VETO',
+      arbitration: null,
+    };
+    return Object.freeze(vetoed);
+  }
   if (trace.counted.length < MIN_RATINGS_PER_MUST_HAVE) {
     const blocked: GateTrace = {
       ...trace,
@@ -160,10 +200,12 @@ function traceOf(
   cards: readonly Scorecard[],
   current: Map<string, Readonly<Record<string, Rating>>>,
   moved: Set<string>,
+  overridden: Map<string, VetoOverride>,
 ): CompetencyTrace {
   const ratings: RatingTrace[] = [];
   const counted: number[] = [];
   const notAssessedBy: string[] = [];
+  const raised: VetoRaise[] = [];
   for (const card of cards) {
     const rating = current.get(card.cardId)?.[competency.id] ?? NOT_ASSESSED;
     const level = rating === NOT_ASSESSED ? null : anchorPosition(rating, competency);
@@ -172,13 +214,30 @@ function traceOf(
       cardId: card.cardId,
       rating,
       level,
-      amended: moved.has(movedKey(card.cardId, competency.id)),
+      amended: moved.has(pairKey(card.cardId, competency.id)),
     };
     ratings.push(Object.freeze(filed));
     if (level === null) {
       notAssessedBy.push(card.interviewerId);
     } else {
       counted.push(level);
+    }
+    if (competency.veto !== null && rating === competency.veto) {
+      const override = overridden.get(pairKey(card.cardId, competency.id));
+      raised.push(
+        Object.freeze({
+          interviewerId: card.interviewerId,
+          cardId: card.cardId,
+          override:
+            override === undefined
+              ? null
+              : Object.freeze({
+                  by: override.by,
+                  reasonDigest: override.reasonDigest,
+                  seq: override.seq,
+                }),
+        }),
+      );
     }
   }
   counted.sort((left, right) => left - right);
@@ -196,6 +255,19 @@ function traceOf(
     counted: Object.freeze(counted),
     notAssessedBy: Object.freeze(notAssessedBy),
     ratings: Object.freeze(ratings),
+    veto: vetoOf(competency, raised),
+  };
+  return Object.freeze(trace);
+}
+
+function vetoOf(competency: Competency, raised: readonly VetoRaise[]): VetoTrace | null {
+  if (competency.veto === null || raised.length === 0) {
+    return null;
+  }
+  const trace: VetoTrace = {
+    anchor: competency.veto,
+    raised: Object.freeze([...raised]),
+    resolved: raised.every((filed) => filed.override !== null),
   };
   return Object.freeze(trace);
 }
@@ -210,7 +282,7 @@ function lowerMedianOf(sorted: readonly number[]): number | null {
 function movedLevels(loop: Loop, candidateRef: string): Set<string> {
   const moved = new Set<string>();
   for (const amendment of loop.amendmentsAfterReveal(candidateRef)) {
-    moved.add(movedKey(amendment.cardId, amendment.competencyId));
+    moved.add(pairKey(amendment.cardId, amendment.competencyId));
   }
   return moved;
 }
@@ -223,6 +295,14 @@ function settledGates(loop: Loop, candidateRef: string): Map<string, Arbitration
   return settled;
 }
 
-function movedKey(cardId: string, competencyId: string): string {
+function overriddenVetoes(loop: Loop, candidateRef: string): Map<string, VetoOverride> {
+  const kept = new Map<string, VetoOverride>();
+  for (const override of loop.vetoOverrides(candidateRef)) {
+    kept.set(pairKey(override.cardId, override.competencyId), override);
+  }
+  return kept;
+}
+
+function pairKey(cardId: string, competencyId: string): string {
   return `${cardId}\u0000${competencyId}`;
 }

@@ -2,7 +2,7 @@ export { canonicalize } from './canonical.ts';
 export { SALT_BYTES, commitmentOf, verifyChain } from './chain.ts';
 export type { ChainCheck, ChainEntry } from './chain.ts';
 export { SealedLoopError } from './errors.ts';
-export { identityOf } from './identity.ts';
+export { identityOf, requireHuman } from './identity.ts';
 export type { ActorRef, Identity, IdentityKind } from './identity.ts';
 export { Loop } from './loop.ts';
 export type {
@@ -13,7 +13,9 @@ export type {
   Debrief,
   Erasure,
   ErasureRequest,
+  FinalizeRequest,
   LoopOptions,
+  OverrideVetoRequest,
   PendingView,
   RecusedView,
   SealedView,
@@ -32,12 +34,16 @@ export type {
   ArbitrationTrace,
   BlockedReason,
   CompetencyTrace,
+  GateReason,
   GateStatus,
   GateTrace,
+  OverrideTrace,
   RatingTrace,
   RuleOutcome,
   RuleStatus,
   RuleTrace,
+  VetoRaise,
+  VetoTrace,
 } from './outcome.ts';
 export { NOT_ASSESSED } from './rating.ts';
 export type { Rating } from './rating.ts';
@@ -79,11 +85,14 @@ export type {
   Arbitration,
   Assignment,
   CommitSeal,
+  Decision,
+  DecisionKind,
   Recusal,
   Resolution,
   Retention,
   Reveal,
   Store,
+  VetoOverride,
 } from './store.ts';
 export { digestOf } from './vault.ts';
 export type {

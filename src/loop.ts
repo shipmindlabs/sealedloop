@@ -1,11 +1,13 @@
 import { commitmentOf, newSalt, nextEntry, verifyChain } from './chain.ts';
 import type { ChainEntry } from './chain.ts';
 import { SealedLoopError } from './errors.ts';
+import { requireHuman } from './identity.ts';
+import type { ActorRef } from './identity.ts';
 import { evaluateRule } from './outcome.ts';
 import type { AgendaItem, CompetencyTrace } from './outcome.ts';
 import { NOT_ASSESSED } from './rating.ts';
 import type { Rating } from './rating.ts';
-import { assertSameRubric } from './rubric.ts';
+import { DEFAULT_MIN_REASON_CHARS, assertSameRubric } from './rubric.ts';
 import type { Competency, Rubric } from './rubric.ts';
 import {
   checkSubmittable,
@@ -20,11 +22,14 @@ import type {
   Amendment,
   Arbitration,
   Assignment,
+  Decision,
+  DecisionKind,
   Recusal,
   Resolution,
   Retention,
   Reveal,
   Store,
+  VetoOverride,
 } from './store.ts';
 import { digestOf } from './vault.ts';
 import type { TextRead, TextResolver, Tombstone } from './vault.ts';
@@ -43,14 +48,25 @@ export interface AssignOptions {
 }
 
 export interface AmendRequest {
-  readonly by: string;
+  readonly by: ActorRef;
   readonly reason: string;
 }
 
 export interface ArbitrateRequest {
-  readonly by: string;
+  readonly by: ActorRef;
   readonly resolution: Resolution;
   readonly reason: string;
+}
+
+export interface OverrideVetoRequest {
+  readonly by: ActorRef;
+  readonly reason: string;
+}
+
+export interface FinalizeRequest {
+  readonly by: ActorRef;
+  readonly decision: DecisionKind;
+  readonly reason?: string;
 }
 
 export interface SealedView {
@@ -161,9 +177,16 @@ export class Loop {
     return assignment;
   }
 
-  submit(card: Scorecard): Scorecard {
+  submit(card: Scorecard, by: ActorRef = card.interviewerId): Scorecard {
     const loopId = requireText(card.loopId, 'loopId', 'INVALID_SCORECARD');
     const interviewerId = requireText(card.interviewerId, 'interviewerId', 'INVALID_SCORECARD');
+    const author = requireHuman(by, 'submitting a card', 'by', 'INVALID_SCORECARD');
+    if (author !== interviewerId) {
+      throw new SealedLoopError(
+        'NOT_AUTHOR',
+        `${author} did not write the card ${interviewerId} filed for ${card.candidateRef}`,
+      );
+    }
     if (loopId !== this.loopId) {
       throw new SealedLoopError('WRONG_LOOP', `the card belongs to ${loopId}, not to ${this.loopId}`);
     }
@@ -236,16 +259,11 @@ export class Loop {
     return recusal;
   }
 
-  amend(
-    cardId: string,
-    competencyId: string,
-    level: Rating,
-    request: AmendRequest,
-  ): Amendment {
+  amend(cardId: string, competencyId: string, level: Rating, request: AmendRequest): Amendment {
     const card = this.#card(cardId);
     const assignment = this.#panel(card.candidateRef);
     const ref = assignment.candidateRef;
-    const by = requireText(request.by, 'by', 'INVALID_AMENDMENT');
+    const by = requireHuman(request.by, 'amending a card', 'by', 'INVALID_AMENDMENT');
     if (by !== card.interviewerId) {
       throw new SealedLoopError(
         'NOT_AUTHOR',
@@ -307,11 +325,7 @@ export class Loop {
     );
   }
 
-  arbitrate(
-    candidateRef: string,
-    competencyId: string,
-    request: ArbitrateRequest,
-  ): Arbitration {
+  arbitrate(candidateRef: string, competencyId: string, request: ArbitrateRequest): Arbitration {
     const assignment = this.#panel(candidateRef);
     const ref = assignment.candidateRef;
     if (this.#store.readReveal(ref) === undefined) {
@@ -320,7 +334,7 @@ export class Loop {
         `the cards for ${ref} have not been revealed; a split is read at the debrief`,
       );
     }
-    const by = requireText(request.by, 'by', 'INVALID_ARBITRATION');
+    const by = requireHuman(request.by, 'arbitrating a split', 'by', 'INVALID_ARBITRATION');
     const reason = requireText(request.reason, 'reason', 'INVALID_ARBITRATION');
     const resolution = request.resolution;
     if (resolution !== 'meets-bar' && resolution !== 'below-bar') {
@@ -376,6 +390,121 @@ export class Loop {
   arbitrations(candidateRef: string): readonly Arbitration[] {
     const assignment = this.#panel(candidateRef);
     return Object.freeze([...this.#store.readArbitrations(assignment.candidateRef)]);
+  }
+
+  overrideVeto(
+    cardId: string,
+    competencyId: string,
+    request: OverrideVetoRequest,
+  ): VetoOverride {
+    const card = this.#card(cardId);
+    const assignment = this.#panel(card.candidateRef);
+    const ref = assignment.candidateRef;
+    const by = requireHuman(request.by, 'overriding a veto', 'by', 'INVALID_OVERRIDE');
+    if (this.#store.readReveal(ref) === undefined) {
+      throw new SealedLoopError(
+        'NOT_REVEALED',
+        `the cards for ${ref} have not been revealed; a veto is read at the debrief`,
+      );
+    }
+    const competency = competencyOf(card.rubric, competencyId);
+    if (competency.veto === null) {
+      throw new SealedLoopError(
+        'NO_VETO',
+        `${competency.id} declares no veto anchor; there is nothing to override`,
+      );
+    }
+    const rated = this.currentRatings(card.cardId)[competency.id] ?? NOT_ASSESSED;
+    if (rated !== competency.veto) {
+      throw new SealedLoopError(
+        'NO_VETO',
+        `${card.interviewerId} rated ${competency.id} ${rated}, not the veto anchor ${competency.veto}`,
+      );
+    }
+    const reason = requireReason(request.reason, card.rubric.minReasonChars, 'INVALID_OVERRIDE');
+    const reasonDigest = digestOf(reason);
+    const entry = this.#append(ref, 'override-veto', {
+      candidateRef: ref,
+      cardId: card.cardId,
+      competencyId: competency.id,
+      by,
+      reasonDigest,
+    });
+    this.#store.writeText(ref, reasonDigest, reason);
+    const override: VetoOverride = Object.freeze({
+      candidateRef: ref,
+      cardId: card.cardId,
+      competencyId: competency.id,
+      by,
+      reasonDigest,
+      seq: entry.seq,
+    });
+    this.#store.writeVetoOverride(override);
+    return override;
+  }
+
+  vetoOverrides(candidateRef: string): readonly VetoOverride[] {
+    const assignment = this.#panel(candidateRef);
+    return Object.freeze([...this.#store.readVetoOverrides(assignment.candidateRef)]);
+  }
+
+  finalize(candidateRef: string, request: FinalizeRequest): Decision {
+    const assignment = this.#panel(candidateRef);
+    const ref = assignment.candidateRef;
+    const by = requireHuman(request.by, 'finalizing a loop', 'by', 'INVALID_DECISION');
+    const decision = request.decision;
+    if (decision !== 'hire' && decision !== 'no-hire') {
+      throw new SealedLoopError(
+        'INVALID_DECISION',
+        `decision must be hire or no-hire, not ${display(decision)}`,
+      );
+    }
+    if (this.#store.readDecision(ref) !== undefined) {
+      throw new SealedLoopError(
+        'ALREADY_FINALIZED',
+        `${ref} already carries a decision; it is recorded once`,
+      );
+    }
+    const outcome = evaluateRule(this, ref);
+    const minChars =
+      this.#store.readCards(ref)[0]?.rubric.minReasonChars ?? DEFAULT_MIN_REASON_CHARS;
+    const departed =
+      outcome.status === 'blocked' || (outcome.status === 'meets-rule') !== (decision === 'hire');
+    const written = typeof request.reason === 'string' ? request.reason.normalize('NFC') : '';
+    if (departed && [...written.trim()].length < minChars) {
+      throw new SealedLoopError(
+        'DEVIATION_UNEXPLAINED',
+        `a ${decision} beside a ${outcome.status} outcome needs a reason of ${minChars} characters or more`,
+      );
+    }
+    const reasonDigest = written.trim() === '' ? null : digestOf(written);
+    const entry = this.#append(ref, 'finalize', {
+      candidateRef: ref,
+      by,
+      decision,
+      reasonDigest,
+      departed,
+      ruleStatus: outcome.status,
+    });
+    if (reasonDigest !== null) {
+      this.#store.writeText(ref, reasonDigest, written);
+    }
+    const filed: Decision = Object.freeze({
+      candidateRef: ref,
+      by,
+      decision,
+      reasonDigest,
+      departed,
+      ruleStatus: outcome.status,
+      seq: entry.seq,
+    });
+    this.#store.writeDecision(filed);
+    return filed;
+  }
+
+  decision(candidateRef: string): Decision | undefined {
+    const assignment = this.#panel(candidateRef);
+    return this.#store.readDecision(assignment.candidateRef);
   }
 
   debriefAgenda(candidateRef: string): readonly AgendaItem[] {
@@ -695,6 +824,14 @@ function requireInstant(value: unknown, field: string, code: string): string {
     return new Date(parsed).toISOString();
   }
   throw new SealedLoopError(code, `${field} must be an ISO 8601 instant or a Date`);
+}
+
+function requireReason(value: unknown, minChars: number, code: string): string {
+  const text = requireText(value, 'reason', code);
+  if ([...text.trim()].length < minChars) {
+    throw new SealedLoopError(code, `reason must hold ${minChars} characters or more`);
+  }
+  return text;
 }
 
 function requireText(value: unknown, field: string, code: string): string {
