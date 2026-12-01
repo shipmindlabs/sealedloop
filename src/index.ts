@@ -94,6 +94,15 @@ export type {
   Store,
   VetoOverride,
 } from './store.ts';
+export { checkManifest, stageOf } from './takehome/aipolicy.ts';
+export type {
+  AiPolicy,
+  AiUse,
+  Manifest,
+  ManifestCheck,
+  Stage,
+  StageInput,
+} from './takehome/aipolicy.ts';
 export { digestOf } from './vault.ts';
 export type {
   ErasedText,

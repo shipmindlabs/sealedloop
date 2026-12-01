@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { canonicalize } from './canonical.ts';
 import { SealedLoopError } from './errors.ts';
 import { NOT_ASSESSED } from './rating.ts';
+import { buildStages } from './takehome/aipolicy.ts';
+import type { Stage, StageInput } from './takehome/aipolicy.ts';
 
 export const DEFAULT_MIN_EVIDENCE_CHARS = 80;
 
@@ -29,6 +31,7 @@ export interface Rubric {
   readonly minEvidenceChars: number;
   readonly minReasonChars: number;
   readonly competencies: readonly Competency[];
+  readonly stages: readonly Stage[];
   readonly rubricHash: string;
 }
 
@@ -50,6 +53,7 @@ export interface CompetencyInput {
 export interface RubricInput {
   readonly role: string;
   readonly competencies: readonly CompetencyInput[];
+  readonly stages?: readonly StageInput[];
   readonly minEvidenceChars?: number;
   readonly minReasonChars?: number;
   readonly parent?: string | null;
@@ -58,6 +62,7 @@ export interface RubricInput {
 export interface RubricRevision {
   readonly role?: string;
   readonly competencies?: readonly CompetencyInput[];
+  readonly stages?: readonly StageInput[];
   readonly minEvidenceChars?: number;
   readonly minReasonChars?: number;
 }
@@ -73,6 +78,7 @@ export function createRubric(input: RubricInput): Rubric {
     input.minEvidenceChars ?? DEFAULT_MIN_EVIDENCE_CHARS,
     input.minReasonChars ?? DEFAULT_MIN_REASON_CHARS,
     input.parent ?? null,
+    input.stages,
   );
 }
 
@@ -83,6 +89,7 @@ export function reviseRubric(rubric: Rubric, changes: RubricRevision = {}): Rubr
     changes.minEvidenceChars ?? rubric.minEvidenceChars,
     changes.minReasonChars ?? rubric.minReasonChars,
     rubric.rubricHash,
+    changes.stages ?? rubric.stages,
   );
 }
 
@@ -115,16 +122,21 @@ function build(
   minEvidenceChars: unknown,
   minReasonChars: unknown,
   parent: string | null,
+  stages: unknown,
 ): Rubric {
+  const declared = buildStages(stages);
   const body = {
     role: requireText(role, 'role'),
     parent: parent === null ? null : requireText(parent, 'parent'),
     minEvidenceChars: requireCount(minEvidenceChars, 'minEvidenceChars'),
     minReasonChars: requireCount(minReasonChars, 'minReasonChars'),
     competencies: buildCompetencies(competencies),
+    // A rubric that names no stage carries no stages key at all, so declaring none
+    // is not itself a policy change.
+    ...(declared.length === 0 ? {} : { stages: declared }),
   };
   const rubricHash = createHash('sha256').update(canonicalize(body), 'utf8').digest('hex');
-  return deepFreeze({ ...body, rubricHash });
+  return deepFreeze({ ...body, stages: declared, rubricHash });
 }
 
 function buildCompetencies(value: unknown): Competency[] {
