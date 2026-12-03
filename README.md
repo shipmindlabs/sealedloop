@@ -4,7 +4,7 @@ An interview-loop engine: a frozen rubric, sealed independent scorecards, rating
 anchored levels backed by evidence, and a declared aggregation rule — so a hiring decision
 can be traced back to what each interviewer actually observed.
 
-Eight invariants are in place so far: **a rubric is identified by the hash of its own
+Nine invariants are in place so far: **a rubric is identified by the hash of its own
 content, and scorecards that rest on two different rubrics are refused instead of
 averaged**; **a rating is an anchor of that competency or the explicit value
 `NOT_ASSESSED` — never a bare number, never silence**; **another interviewer's card
@@ -16,9 +16,12 @@ chain still verifies**; **once the debrief has revealed the cards a level stops 
 quietly: an amendment is filed beside the original, with a reason, and the original stays
 readable**; **the rule judges each must-have alone, so a top anchor elsewhere never
 offsets a failed one, and a must-have carrying fewer than two independent ratings blocks
-the rule instead of passing it**; and **a must-have the panel split on is neither averaged
+the rule instead of passing it**; **a must-have the panel split on is neither averaged
 nor rounded: it blocks until somebody who did not rate it records a resolution, and the
-debrief opens on the widest gap.**
+debrief opens on the widest gap**; and **the acts that commit a panel to a reading belong
+to a named human: an assistant may draft a card and write notes, those notes are marked
+with its name and count for nothing until the card's author confirms them, and a submit,
+an amendment, an arbitration or a decision made in an assistant's name is refused.**
 
 ## Requirements
 
@@ -110,6 +113,58 @@ a top or bottom anchor has no evidence note filed under that competency holding 
 assessed can never be ranked below the lowest anchor. `anchorPosition(anchorId, competency)`
 returns the declared level of that anchor.
 
+### Who acts, and what an assistant may do
+
+```ts
+import { addEvidence, confirmNote, draftScorecard, setRating } from 'sealedloop';
+
+const assistant = { id: 'bot-1', kind: 'assistant' as const };
+
+let draft = draftScorecard(rubric, {
+  loopId: 'loop-14',
+  candidateRef: 'cand-7',
+  interviewerId: 'eng-3',
+});
+draft = setRating(draft, 'systems-design', 'sd-strong');
+draft = addEvidence(draft, 'systems-design', 'Walked a rollback plan for the payment path.', assistant);
+
+draft.assistantDrafted; // [ { digest, draftedBy: 'bot-1', confirmedBy: null } ]
+loop.submit(draft); // throws EVIDENCE_REQUIRED: the note behind the top anchor is an unconfirmed draft
+
+const digest = draft.assistantDrafted[0].digest;
+const confirmed = confirmNote(draft, digest, 'eng-3');
+confirmed.assistantDrafted[0].confirmedBy; // 'eng-3' — the note counts from here on
+
+loop.submit(confirmed); // eng-3 files it
+loop.submit(confirmed, assistant); // throws ASSISTANT_NOT_ALLOWED
+```
+
+An actor is an id or `{ id, kind }`, where `kind` is `'human'` or `'assistant'` and defaults
+to `'human'` — a bare string is a human, and any other kind is `INVALID_*` for the call that
+read it. `identityOf(actor, field, code)` is where that reading happens and `requireHuman` is
+what the acts that commit the panel call.
+
+`submit`, `amend`, `arbitrate` and `finalize` refuse an assistant with
+`ASSISTANT_NOT_ALLOWED`, naming the id and the act. Nothing is filed, no chain entry is
+appended and no text enters the vault. What an assistant may do is everything that leaves the
+record unchanged: draft a card, set a level on the draft, write a note.
+
+`addEvidence(card, competencyId, text, by)` takes the author of the note. A note an assistant
+wrote is filed under the competency as usual and also listed on `card.assistantDrafted` as
+`{ digest, draftedBy, confirmedBy }` with `confirmedBy: null`. While it sits there unconfirmed
+it backs nothing: a top or bottom anchor resting on it is `EVIDENCE_REQUIRED`, in
+`checkSubmittable` and again in `submit`, with a message that says the note is a draft its
+author has not confirmed rather than that it is too short. A note a human filed carries no
+mark at all.
+
+`confirmNote(card, digest, by)` is the human author saying the note is theirs. It belongs to
+the interviewer the card is written for — anybody else, a hiring manager included, gets
+`NOT_AUTHOR` — it refuses an assistant with `ASSISTANT_NOT_ALLOWED` and a missing id with
+`INVALID_CONFIRMATION`, and a digest no drafted note on that card carries is `UNKNOWN_NOTE`.
+It returns a new card with `confirmedBy` set; confirming twice returns the same card. The
+mark survives `submit`, so a filed card still says which notes an assistant drafted and who
+confirmed each of them.
+
 ### The loop
 
 ```ts
@@ -143,6 +198,9 @@ with the card in full, or `RECUSED` with the reason read out of the vault.
 A viewer is an id or `{ id, role }`. The role is accepted and then carries no weight:
 `{ id: 'hm-1', role: 'hiring-manager' }` reads what any other outsider reads. What unseals a
 panel is having filed, not a title.
+
+`submit(card, by)` takes the actor filing it and defaults to the interviewer the card names.
+Anybody else is `NOT_AUTHOR` and an assistant is `ASSISTANT_NOT_ALLOWED`.
 
 The optional `displayName` is kept as a digest on the assignment, never as text; it is the
 only place a candidate's name enters the loop at all.
@@ -190,12 +248,13 @@ a revealed card throw `FROZEN_AFTER_REVEAL`, and so does a `submit` for that can
 
 A level still moves, but only in the open. `amend(cardId, competencyId, level, { by, reason })`
 belongs to the author of that card alone — anyone else gets `NOT_AUTHOR`, a hiring manager
-included — it needs a non-empty reason (`INVALID_AMENDMENT`), it refuses before the reveal
-with `NOT_REVEALED`, and it names an unknown card with `UNKNOWN_CARD`. The level goes through
-the same check as `setRating`, so `OFF_SCALE` and `UNKNOWN_COMPETENCY` still apply. It appends
-an `amend` entry to the chain, keeps the reason in the vault behind its digest, and files the
-amendment beside the original with `afterReveal: true`. The card itself is untouched: a card
-filed as `sd-strong` still reads `sd-strong` in `readCards` and in a later debrief.
+included, and an assistant gets `ASSISTANT_NOT_ALLOWED` — it needs a non-empty reason
+(`INVALID_AMENDMENT`), it refuses before the reveal with `NOT_REVEALED`, and it names an
+unknown card with `UNKNOWN_CARD`. The level goes through the same check as `setRating`, so
+`OFF_SCALE` and `UNKNOWN_COMPETENCY` still apply. It appends an `amend` entry to the chain,
+keeps the reason in the vault behind its digest, and files the amendment beside the original
+with `afterReveal: true`. The card itself is untouched: a card filed as `sd-strong` still
+reads `sd-strong` in `readCards` and in a later debrief.
 
 `currentRatings(cardId)` is what a rule reads: the filed ratings with the latest amendment of
 each competency laid over them. `amendmentsAfterReveal(candidateRef)` lists every amendment in
@@ -285,13 +344,13 @@ of; it is a question for somebody who was not in either room.
 
 `arbitrate(candidateRef, competencyId, { by, resolution, reason })` records the answer.
 `resolution` is `'meets-bar'` or `'below-bar'` and it decides that competency. The arbiter must
-be somebody who neither rated that competency for that candidate nor recused from the loop —
-either one is `ARBITER_INVOLVED`, and an amended level counts as having rated it. The reason is
-required (`INVALID_ARBITRATION`, which also names a resolution that is neither side of the bar),
-it refuses before the reveal with `NOT_REVEALED`, and a competency outside the rubric is
-`UNKNOWN_COMPETENCY`. It appends an `arbitrate` entry to the chain, keeps the reason in the vault
-behind its digest, and files the arbitration where `arbitrations(candidateRef)` and the gate
-trace can both name who settled it.
+be a human who neither rated that competency for that candidate nor recused from the loop —
+either one is `ARBITER_INVOLVED`, an assistant is `ASSISTANT_NOT_ALLOWED`, and an amended level
+counts as having rated it. The reason is required (`INVALID_ARBITRATION`, which also names a
+resolution that is neither side of the bar), it refuses before the reveal with `NOT_REVEALED`,
+and a competency outside the rubric is `UNKNOWN_COMPETENCY`. It appends an `arbitrate` entry to
+the chain, keeps the reason in the vault behind its digest, and files the arbitration where
+`arbitrations(candidateRef)` and the gate trace can both name who settled it.
 
 Nothing is rewritten. The cards keep the anchors they were filed with, `counted` still holds both
 levels, and the decided gate carries `arbitration: { by, resolution, reasonDigest, seq }` beside
@@ -395,10 +454,11 @@ no canonical form, `INVALID_RUBRIC` for a rubric that cannot be frozen as given,
 `ALREADY_SUBMITTED`, `RECUSED`, `INVALID_RECUSAL`, `INVALID_VIEWER`, `NOT_ALL_IN` and
 `TAMPERED` for the loop, `FROZEN_AFTER_REVEAL`, `NOT_REVEALED`, `UNKNOWN_CARD`,
 `NOT_AUTHOR` and `INVALID_AMENDMENT` for a card after the reveal, `ARBITER_INVOLVED` and
-`INVALID_ARBITRATION` for an arbitration, and `INVALID_DIGEST`, `INVALID_ERASURE` and
-`INVALID_RETENTION` for the vault. A blocked gate is not one of them:
-`UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL` and `ARBITRATION_REQUIRED` are reasons carried in a
-rule trace.
+`INVALID_ARBITRATION` for an arbitration, `ASSISTANT_NOT_ALLOWED` for a human act attempted
+in an assistant's name with `INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a
+confirmation, and `INVALID_DIGEST`, `INVALID_ERASURE` and `INVALID_RETENTION` for the vault.
+A blocked gate is not one of them: `UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL` and
+`ARBITRATION_REQUIRED` are reasons carried in a rule trace.
 
 ## Tests
 
@@ -460,6 +520,13 @@ npm test
   substance: a long note that says nothing still passes.
 - Evidence is required at the ends of the scale only, where a rating is hardest to revisit.
   Middle anchors are taken as given.
+- A `kind` is a claim the caller makes, not an authentication. `'eng-3'` and
+  `{ id: 'bot-1', kind: 'assistant' }` are both taken at face value; what the rule buys is
+  that an assistant acting in its own name cannot file, amend, arbitrate or decide, and that
+  a note it wrote is marked until a human stands behind it. A caller that passes an assistant
+  off as a human is not caught here.
+- A confirmation covers a note, not the rating beside it. `confirmNote` says the author stands
+  behind that text; the level came from `setRating` and nothing records who chose it.
 - `MemoryStore` keeps everything in one process and nothing survives a restart. There is no
   transport and no identity model: the loop trusts the ids it is handed.
 
