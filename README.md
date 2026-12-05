@@ -4,7 +4,7 @@ An interview-loop engine: a frozen rubric, sealed independent scorecards, rating
 anchored levels backed by evidence, and a declared aggregation rule — so a hiring decision
 can be traced back to what each interviewer actually observed.
 
-Nine invariants are in place so far: **a rubric is identified by the hash of its own
+Ten invariants are in place so far: **a rubric is identified by the hash of its own
 content, and scorecards that rest on two different rubrics are refused instead of
 averaged**; **a rating is an anchor of that competency or the explicit value
 `NOT_ASSESSED` — never a bare number, never silence**; **another interviewer's card
@@ -18,10 +18,13 @@ readable**; **the rule judges each must-have alone, so a top anchor elsewhere ne
 offsets a failed one, and a must-have carrying fewer than two independent ratings blocks
 the rule instead of passing it**; **a must-have the panel split on is neither averaged
 nor rounded: it blocks until somebody who did not rate it records a resolution, and the
-debrief opens on the widest gap**; and **the acts that commit a panel to a reading belong
+debrief opens on the widest gap**; **the acts that commit a panel to a reading belong
 to a named human: an assistant may draft a card and write notes, those notes are marked
 with its name and count for nothing until the card's author confirms them, and a submit,
-an amendment, an arbitration or a decision made in an assistant's name is refused.**
+an amendment, an arbitration or a decision made in an assistant's name is refused**; and
+**a rating on a competency's declared veto anchor holds the outcome below-rule until a
+named human records an override with a written reason, and the veto rating itself is never
+removed.**
 
 ## Requirements
 
@@ -144,7 +147,7 @@ to `'human'` — a bare string is a human, and any other kind is `INVALID_*` for
 read it. `identityOf(actor, field, code)` is where that reading happens and `requireHuman` is
 what the acts that commit the panel call.
 
-`submit`, `amend`, `arbitrate` and `finalize` refuse an assistant with
+`submit`, `amend`, `arbitrate`, `overrideVeto` and `finalize` refuse an assistant with
 `ASSISTANT_NOT_ALLOWED`, naming the id and the act. Nothing is filed, no chain entry is
 appended and no text enters the vault. What an assistant may do is everything that leaves the
 record unchanged: draft a card, set a level on the draft, write a note.
@@ -218,8 +221,9 @@ everybody recused.
 
 `Store` is the whole persistence seam: assignments, cards, recusals, chain entries, the salt
 kept beside each sealed card, the reveal that froze a candidate, the amendments filed after
-it, the arbitrations that settled a split, the per-candidate text vault and the retention
-dates. `MemoryStore` keeps a loop in process, and `new Loop({ loopId })` makes one for you.
+it, the arbitrations that settled a split, the veto overrides recorded against a card, the
+per-candidate text vault and the retention dates. `MemoryStore` keeps a loop in process, and
+`new Loop({ loopId })` makes one for you.
 
 ### After the reveal
 
@@ -357,6 +361,57 @@ levels, and the decided gate carries `arbitration: { by, resolution, reasonDiges
 them — so a settled must-have reads as a resolution somebody put their name to, not as a split
 that quietly averaged out.
 
+### A veto waits for a named human
+
+```ts
+const rubric = createRubric({
+  role: 'Backend Engineer',
+  minReasonChars: 20,
+  competencies: [
+    { id: 'integrity', mustHave: true, bar: 2, veto: 'in-concern', anchors: [ … ] },
+    { id: 'testing', mustHave: true, bar: 2, anchors: [ … ] },
+  ],
+});
+
+const outcome = evaluateRule(loop, 'cand-7');
+outcome.status; // 'below-rule' while the veto stands
+outcome.trace.gates[0];
+// { competencyId: 'integrity', status: 'below-bar', reason: 'UNRESOLVED_VETO',
+//   counted: [1, 3], arbitration: null,
+//   veto: { anchor: 'in-concern', resolved: false,
+//           raised: [ { interviewerId: 'eng-3', cardId, override: null } ] }, … }
+
+const override = loop.overrideVeto(cardId, 'integrity', {
+  by: 'hm-1',
+  reason: 'Checked the repository with him: the claim was a misreading, not a lie.',
+});
+override.seq; // the seq of the 'override-veto' entry in the chain
+
+loop.vetoOverrides('cand-7'); // every override, oldest first
+loop.revealedCards('cand-7')[0].ratings['integrity']; // 'in-concern', as it was filed
+```
+
+A competency may declare one of its own anchors as `veto`; anything else is `INVALID_RUBRIC`.
+A rating on that anchor is not a low level to take a median of. While it stands the
+competency's `veto` trace reads `resolved: false`, the gate carries `UNRESOLVED_VETO`, and the
+outcome is `below-rule` however the other gates fall — a veto outranks a `blocked` gate and a
+meeting of every bar alike.
+
+`overrideVeto(cardId, competencyId, { by, reason })` is somebody putting their name to the
+loop going on anyway. It must be a human (`ASSISTANT_NOT_ALLOWED`) and it needs a written
+reason of at least `rubric.minReasonChars` characters, 40 by default (`INVALID_OVERRIDE`). It
+refuses before the reveal with `NOT_REVEALED`, an unknown card with `UNKNOWN_CARD`, a
+competency outside the rubric with `UNKNOWN_COMPETENCY`, and a competency that declares no
+veto anchor — or a card that did not rate the veto anchor — with `NO_VETO`. It appends an
+`override-veto` entry to the chain, keeps the reason in the vault behind its digest, and files
+the override where `vetoOverrides(candidateRef)` and the `veto` trace both name who carried it.
+
+The veto rating stays where it was filed. Once every veto raised on a competency is overridden
+the gate goes back to the ordinary reading — the levels are counted as they always were, so a
+panel one anchor apart may read `meets-bar` and a panel two apart still waits for an arbiter.
+An override covers one card and one competency: a second interviewer who rated the veto anchor
+needs an override of their own before the outcome moves.
+
 ### The commitment chain
 
 Each candidate has an append-only chain of entries `{ seq, prev, kind, body, hash }`, where
@@ -364,7 +419,8 @@ Each candidate has an append-only chain of entries `{ seq, prev, kind, body, has
 `{ seq, prev, kind, body }`. `assign` writes one entry, `submit` writes a `commit` entry,
 `recuse` writes a `recuse` entry holding a digest of the reason rather than its text, `amend`
 writes an `amend` entry, `arbitrate` writes an `arbitrate` entry holding the resolution and the
-digest of the reason, and `eraseCandidate` writes an `erasure` entry.
+digest of the reason, `overrideVeto` writes an `override-veto` entry holding the card, the
+competency and the digest of the reason, and `eraseCandidate` writes an `erasure` entry.
 
 ```ts
 import { verifyChain } from 'sealedloop';
@@ -454,11 +510,12 @@ no canonical form, `INVALID_RUBRIC` for a rubric that cannot be frozen as given,
 `ALREADY_SUBMITTED`, `RECUSED`, `INVALID_RECUSAL`, `INVALID_VIEWER`, `NOT_ALL_IN` and
 `TAMPERED` for the loop, `FROZEN_AFTER_REVEAL`, `NOT_REVEALED`, `UNKNOWN_CARD`,
 `NOT_AUTHOR` and `INVALID_AMENDMENT` for a card after the reveal, `ARBITER_INVOLVED` and
-`INVALID_ARBITRATION` for an arbitration, `ASSISTANT_NOT_ALLOWED` for a human act attempted
-in an assistant's name with `INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a
-confirmation, and `INVALID_DIGEST`, `INVALID_ERASURE` and `INVALID_RETENTION` for the vault.
-A blocked gate is not one of them: `UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL` and
-`ARBITRATION_REQUIRED` are reasons carried in a rule trace.
+`INVALID_ARBITRATION` for an arbitration, `NO_VETO` and `INVALID_OVERRIDE` for a veto
+override, `ASSISTANT_NOT_ALLOWED` for a human act attempted in an assistant's name with
+`INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a confirmation, and `INVALID_DIGEST`,
+`INVALID_ERASURE` and `INVALID_RETENTION` for the vault. A gate reason is not one of them:
+`UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL`, `ARBITRATION_REQUIRED` and `UNRESOLVED_VETO` are
+carried in a rule trace.
 
 ## Tests
 
@@ -500,6 +557,12 @@ npm test
 - An arbiter is uninvolved by the record, not by a title. Anybody who did not rate that
   competency for that candidate and did not recuse can arbitrate it; the loop trusts the ids it
   is handed and does not know who was in the room.
+- A veto is read off the rating, not off a separate flag. An amendment onto the veto anchor
+  raises a veto like any other filed level, and an amendment away from it clears one without
+  an override; both moves stay in the record with their reasons.
+- An override is a reason somebody signed, not a re-score. It changes no level, it clears only
+  the veto on the card it names, and nothing here limits who may override or how often — what
+  it buys is that the outcome cannot move past a veto anonymously.
 - Only must-haves wait. A competency that is not a must-have carries its spread on the agenda
   and gates nothing, so a panel split on it is discussed rather than resolved.
 - The two-rating floor is one constant for every competency. `MIN_RATINGS_PER_MUST_HAVE` is
