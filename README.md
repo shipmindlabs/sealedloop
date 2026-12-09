@@ -4,7 +4,7 @@ An interview-loop engine: a frozen rubric, sealed independent scorecards, rating
 anchored levels backed by evidence, and a declared aggregation rule — so a hiring decision
 can be traced back to what each interviewer actually observed.
 
-Ten invariants are in place so far: **a rubric is identified by the hash of its own
+Eleven invariants are in place so far: **a rubric is identified by the hash of its own
 content, and scorecards that rest on two different rubrics are refused instead of
 averaged**; **a rating is an anchor of that competency or the explicit value
 `NOT_ASSESSED` — never a bare number, never silence**; **another interviewer's card
@@ -21,10 +21,13 @@ nor rounded: it blocks until somebody who did not rate it records a resolution, 
 debrief opens on the widest gap**; **the acts that commit a panel to a reading belong
 to a named human: an assistant may draft a card and write notes, those notes are marked
 with its name and count for nothing until the card's author confirms them, and a submit,
-an amendment, an arbitration or a decision made in an assistant's name is refused**; and
+an amendment, an arbitration or a decision made in an assistant's name is refused**;
 **a rating on a competency's declared veto anchor holds the outcome below-rule until a
 named human records an override with a written reason, and the veto rating itself is never
-removed.**
+removed**; and **each stage declares whether AI is allowed, declared or forbidden, that
+declaration is part of the rubric hash, and a submission is read by the manifest it carries
+and by nothing else: a manifest that declares nothing is refused, and one that conflicts
+with the policy is handed to the humans rather than rejected.**
 
 ## Requirements
 
@@ -412,6 +415,66 @@ panel one anchor apart may read `meets-bar` and a panel two apart still waits fo
 An override covers one card and one competency: a second interviewer who rated the veto anchor
 needs an override of their own before the outcome moves.
 
+### An AI policy per stage, declared by the submission
+
+```ts
+import { checkManifest, createRubric, stageOf } from 'sealedloop';
+
+const rubric = createRubric({
+  role: 'Backend Engineer',
+  stages: [
+    { id: 'take-home', ai: 'declared' },
+    { id: 'live-coding', ai: 'forbidden' },
+    { id: 'systems-chat', ai: 'allowed' },
+  ],
+  competencies: [ … ],
+});
+
+const takeHome = stageOf(rubric.stages, 'take-home');
+checkManifest(takeHome, { aiUse: 'used', tools: ['an assistant in the editor'] });
+// { ok: true, stageId: 'take-home', ai: 'declared', aiUse: 'used',
+//   tools: ['an assistant in the editor'], conflict: null }
+
+checkManifest(takeHome, {}); // throws DECLARATION_MISSING
+checkManifest(takeHome, { aiUse: 'none' });
+// { ok: true, stageId: 'take-home', ai: 'declared', aiUse: 'none', tools: [], conflict: null }
+
+const live = stageOf(rubric.stages, 'live-coding');
+checkManifest(live, { aiUse: 'used', tools: ['an assistant in the editor'] });
+// { ok: false, stageId: 'live-coding', ai: 'forbidden', aiUse: 'used',
+//   tools: ['an assistant in the editor'], conflict: 'POLICY_CONFLICT' }
+
+stageOf(rubric.stages, 'pair-debugging'); // throws UNKNOWN_STAGE
+```
+
+A rubric may declare `stages`, each one `{ id, ai }` where `ai` is `'allowed'`, `'declared'` or
+`'forbidden'`. The stages sit in the canonical form the `rubricHash` is taken over, so a policy
+changed mid-loop forks the rubric: `reviseRubric(rubric, { stages })` returns a new hash with
+the old one as its `parent`, and cards filed on either side of the change are refused by
+`assertSameRubric` instead of aggregated. A rubric that names no stage carries no `stages` key
+at all, so declaring none is not itself a policy change. A repeated stage id, or an `ai` that is
+none of the three, is `INVALID_RUBRIC`, and `stageOf(stages, stageId)` names an id the rubric
+does not carry with `UNKNOWN_STAGE`.
+
+`checkManifest(stage, manifest)` reads the declaration a submission arrived with. `aiUse` is
+`'none'`, or `'used'` with a non-empty `tools` list naming what was used. Anything else is
+`DECLARATION_MISSING`: no manifest at all, no `aiUse` field, a `'used'` that names no tools, a
+`'none'` with tools listed beside it. A submission that says nothing is not a submission that
+says no — on an `'allowed'` or a `'declared'` stage, making the declaration is the whole
+requirement, and that is the one thing the engine will not let pass in silence.
+
+`aiUse: 'used'` on a `'forbidden'` stage comes back as `{ ok: false, conflict: 'POLICY_CONFLICT' }`
+rather than as a throw. The conflict is a reading to record and to put in front of the panel
+with the tools it names, never an automatic rejection: a candidate who used a model where the
+stage said not to may have misread the instructions, or have a reason worth hearing, and that is
+a conversation for the humans who will have to live with the decision.
+
+**No detector, here or later.** The check reads the declaration and nothing else. Nothing in this
+engine inspects code or prose for AI authorship, and no AI-text or AI-code detector is or will be
+integrated: they are unreliable, they misfire hardest on people writing in a second language, and
+a loop that leans on one ends up punishing whoever declared honestly. What can be held honestly
+is whether a declaration was made and whether it sits against the policy the rubric froze.
+
 ### The commitment chain
 
 Each candidate has an append-only chain of entries `{ seq, prev, kind, body, hash }`, where
@@ -497,7 +560,8 @@ numbers in ECMAScript form, and every string NFC-normalized first — so `"caf\u
 `"cafe\u0301"` reach the same bytes. Values with no canonical form are refused rather than
 coerced: `NaN`, `Infinity`, `undefined`, lone surrogates, cycles, and anything that is not
 a plain object or array. `rubricHash` is the SHA-256 hex digest of that canonical form,
-computed over the role, the parent hash, the evidence minimum and the ordered competencies.
+computed over the role, the parent hash, the evidence and reason minimums, the ordered
+competencies and the declared stages with their AI policies.
 
 ## Errors
 
@@ -512,10 +576,12 @@ no canonical form, `INVALID_RUBRIC` for a rubric that cannot be frozen as given,
 `NOT_AUTHOR` and `INVALID_AMENDMENT` for a card after the reveal, `ARBITER_INVOLVED` and
 `INVALID_ARBITRATION` for an arbitration, `NO_VETO` and `INVALID_OVERRIDE` for a veto
 override, `ASSISTANT_NOT_ALLOWED` for a human act attempted in an assistant's name with
-`INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a confirmation, and `INVALID_DIGEST`,
+`INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a confirmation, `UNKNOWN_STAGE` and
+`DECLARATION_MISSING` for a stage and the manifest a submission carries, and `INVALID_DIGEST`,
 `INVALID_ERASURE` and `INVALID_RETENTION` for the vault. A gate reason is not one of them:
 `UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL`, `ARBITRATION_REQUIRED` and `UNRESOLVED_VETO` are
-carried in a rule trace.
+carried in a rule trace. Neither is `POLICY_CONFLICT`, which comes back on a manifest check
+rather than being thrown.
 
 ## Tests
 
@@ -563,6 +629,16 @@ npm test
 - An override is a reason somebody signed, not a re-score. It changes no level, it clears only
   the veto on the card it names, and nothing here limits who may override or how often — what
   it buys is that the outcome cannot move past a veto anonymously.
+- An AI policy is read off a declaration, not off the work. `checkManifest` looks at `aiUse`
+  and `tools` and at nothing else, so a candidate who used a model and declared `'none'` is
+  not caught here, and a stage marked `'forbidden'` is a rule stated in advance rather than a
+  rule enforced.
+- `checkManifest` returns a reading, not a record. It takes one stage and one manifest; filing
+  the manifest beside a card, carrying a `POLICY_CONFLICT` into a candidate's chain and
+  deciding what a conflict costs are the caller's, and out of scope here.
+- A stage policy is frozen with the rubric, which is the point and also the cost. Changing one
+  mid-loop forks the hash, so cards filed before the change and cards filed after it no longer
+  aggregate together, and the loop that was already running has to be read on the old rubric.
 - Only must-haves wait. A competency that is not a must-have carries its spread on the agenda
   and gates nothing, so a panel split on it is discussed rather than resolved.
 - The two-rating floor is one constant for every competency. `MIN_RATINGS_PER_MUST_HAVE` is
