@@ -103,6 +103,12 @@ export type {
   Stage,
   StageInput,
 } from './takehome/aipolicy.ts';
+export {
+  DEFAULT_WALKTHROUGH_HUNKS,
+  parseHunks,
+  pickWalkthroughHunks,
+} from './takehome/hunks.ts';
+export type { Hunk, WalkthroughOptions } from './takehome/hunks.ts';
 export { digestOf } from './vault.ts';
 export type {
   ErasedText,
