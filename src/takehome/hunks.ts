@@ -99,10 +99,7 @@ export function parseHunks(diff: string): readonly Hunk[] {
   return Object.freeze(hunks);
 }
 
-export function pickWalkthroughHunks(
-  diff: string,
-  options: WalkthroughOptions,
-): readonly Hunk[] {
+export function pickWalkthroughHunks(diff: string, options: WalkthroughOptions): readonly Hunk[] {
   const base = baseOf(options);
   const wanted = wantedOf(options.n);
   const scaffold = scaffoldOf(options.scaffoldPaths);
@@ -242,13 +239,14 @@ function scaffoldOf(value: unknown): readonly string[] {
   const paths: string[] = [];
   for (let index = 0; index < value.length; index += 1) {
     const entry: unknown = value[index];
-    if (typeof entry !== 'string' || entry.trim() === '') {
+    const path = typeof entry === 'string' ? normalizePath(entry) : '';
+    if (path === '') {
       throw new SealedLoopError(
         'INVALID_WALKTHROUGH',
         `scaffoldPaths[${index}] must be a non-empty path`,
       );
     }
-    paths.push(normalizePath(entry));
+    paths.push(path);
   }
   return paths;
 }
