@@ -109,6 +109,12 @@ export {
   pickWalkthroughHunks,
 } from './takehome/hunks.ts';
 export type { Hunk, WalkthroughOptions } from './takehome/hunks.ts';
+export {
+  DEFAULT_REDACTION_DATE,
+  PSEUDONYM_DOMAIN,
+  redactSeries,
+} from './takehome/redact.ts';
+export type { RedactOptions, RedactedSeries } from './takehome/redact.ts';
 export { digestOf } from './vault.ts';
 export type {
   ErasedText,
