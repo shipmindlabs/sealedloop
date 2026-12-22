@@ -4,7 +4,7 @@ An interview-loop engine: a frozen rubric, sealed independent scorecards, rating
 anchored levels backed by evidence, and a declared aggregation rule — so a hiring decision
 can be traced back to what each interviewer actually observed.
 
-Eleven invariants are in place so far: **a rubric is identified by the hash of its own
+Twelve invariants are in place so far: **a rubric is identified by the hash of its own
 content, and scorecards that rest on two different rubrics are refused instead of
 averaged**; **a rating is an anchor of that competency or the explicit value
 `NOT_ASSESSED` — never a bare number, never silence**; **another interviewer's card
@@ -24,10 +24,13 @@ with its name and count for nothing until the card's author confirms them, and a
 an amendment, an arbitration or a decision made in an assistant's name is refused**;
 **a rating on a competency's declared veto anchor holds the outcome below-rule until a
 named human records an override with a written reason, and the veto rating itself is never
-removed**; and **each stage declares whether AI is allowed, declared or forbidden, that
+removed**; **each stage declares whether AI is allowed, declared or forbidden, that
 declaration is part of the rubric hash, and a submission is read by the manifest it carries
 and by nothing else: a manifest that declares nothing is refused, and one that conflicts
-with the policy is handed to the humans rather than rejected.**
+with the policy is handed to the humans rather than rejected**; and **a take-home patch
+series is rewritten to stable pseudonyms before anyone reads it, and if one token of the
+declared deny-list still reads anywhere in the output the call throws instead of handing
+back a partly redacted series.**
 
 ## Requirements
 
@@ -475,6 +478,73 @@ integrated: they are unreliable, they misfire hardest on people writing in a sec
 a loop that leans on one ends up punishing whoever declared honestly. What can be held honestly
 is whether a declaration was made and whether it sits against the policy the rubric froze.
 
+### A take-home series read without the names on it
+
+```ts
+import { redactSeries } from 'sealedloop';
+
+const series = redactSeries(mbox, {
+  key: 'loop-14 take-home key',
+  denyList: ['Ada Lovelace', 'ada@lovelace.example', 'adalovelace'],
+  reviewerIds: ['eng-3', 'eng-4'],
+});
+
+series.patch;
+// From 9c4a1f0e2b7d6a5c4b3a2f1e0d9c8b7a6f5e4d3c Mon Sep 17 00:00:00 2001
+// From: candidate-3f9a <candidate-3f9a@example.invalid>
+// Date: Thu, 1 Jan 1970 00:00:00 +0000
+// Subject: [PATCH 1/2] widen the ledger header
+// …
+// Signed-off-by: candidate-3f9a <candidate-3f9a@example.invalid>
+// Co-authored-by: candidate-91c4 <candidate-91c4@example.invalid>
+
+series.pseudonyms; // ['candidate-3f9a', 'candidate-91c4'] — one per distinct identity
+
+series.identityFor('candidate-3f9a', ['eng-3']);
+// throws IDENTITY_SEALED: eng-4 has not submitted
+series.identityFor('candidate-3f9a', ['eng-3', 'eng-4']);
+// 'Ada Lovelace <ada@lovelace.example>'
+```
+
+`redactSeries(mbox, { key, denyList, reviewerIds, at })` takes the text of a
+`git format-patch` series and returns a rewritten one. Every `From:` header and every
+`Signed-off-by:` and `Co-authored-by:` trailer is replaced by a pseudonym and its address at
+`PSEUDONYM_DOMAIN` (`example.invalid`, which resolves nowhere by design). The pseudonym is
+`candidate-` followed by the first four hex characters of `HMAC-SHA-256(key, identity)`,
+widened four characters at a time if two identities would otherwise read as one person. Every
+`Date:` header becomes one fixed instant with offset `+0000` — `DEFAULT_REDACTION_DATE`, the
+epoch, unless `at` names another — so the hours somebody worked are not on the page either.
+PGP and SSH signature blocks are dropped whole, from the `BEGIN` line to the `END` line, and
+the folded continuation lines of a rewritten header go with it.
+
+Identities are keyed on the address inside the angle brackets, lowercased, or on the bare name
+when there is none, so `Ada Lovelace <ada@lovelace.example>` and a later
+`<ADA@lovelace.example>` are one pseudonym and the same person across two patches of the same
+series. The key is the whole of the linkage: the same key gives the same pseudonym for the same
+person in a later series, and a key per loop keeps two loops from being joined up.
+
+**Nothing is returned while a declared name remains.** `denyList` is the set of tokens the
+output may not carry — names, email addresses, handles, in any spelling you know of. Before the
+series is handed back the whole of it is NFC-normalized, lowercased and scanned for every token.
+The first one found by position throws `REDACTION_INCOMPLETE` naming the token with its line and
+column; there is no partly redacted result and no best effort. A name in a commit message, in a
+copyright header, in a test fixture or in an author field this code does not rewrite is a thing
+for a person to deal with, not a thing to hand to a reviewer with the headers tidied.
+
+The pseudonym map is sealed the same way a scorecard is.
+`identityFor(pseudonym, submittedBy)` throws `IDENTITY_SEALED` while any id in `reviewerIds` is
+missing from `submittedBy`, naming who the panel is waiting on, and `UNKNOWN_PSEUDONYM` for a
+pseudonym this series never issued. A reviewer learns who wrote the patch after filing their
+reading of it, not before. An empty or malformed `key`, `denyList`, `reviewerIds` or `at` is
+`INVALID_REDACTION`.
+
+**What this does not do.** It removes the obvious signals — the name, the address, the
+timestamp, the signature. Code style and comments still identify people: naming habits, comment
+voice, how a commit message is worded, which editor left the trailing whitespace, a path under
+somebody's home directory, a library only one team reaches for. A reviewer who has read the
+candidate's public repositories may well recognise the work. What the redaction buys is that the
+name is not on the page in front of them, and that is the whole of the claim.
+
 ### The commitment chain
 
 Each candidate has an append-only chain of entries `{ seq, prev, kind, body, hash }`, where
@@ -577,11 +647,12 @@ no canonical form, `INVALID_RUBRIC` for a rubric that cannot be frozen as given,
 `INVALID_ARBITRATION` for an arbitration, `NO_VETO` and `INVALID_OVERRIDE` for a veto
 override, `ASSISTANT_NOT_ALLOWED` for a human act attempted in an assistant's name with
 `INVALID_CONFIRMATION` and `UNKNOWN_NOTE` beside it for a confirmation, `UNKNOWN_STAGE` and
-`DECLARATION_MISSING` for a stage and the manifest a submission carries, and `INVALID_DIGEST`,
-`INVALID_ERASURE` and `INVALID_RETENTION` for the vault. A gate reason is not one of them:
-`UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL`, `ARBITRATION_REQUIRED` and `UNRESOLVED_VETO` are
-carried in a rule trace. Neither is `POLICY_CONFLICT`, which comes back on a manifest check
-rather than being thrown.
+`DECLARATION_MISSING` for a stage and the manifest a submission carries,
+`INVALID_REDACTION`, `REDACTION_INCOMPLETE`, `IDENTITY_SEALED` and `UNKNOWN_PSEUDONYM` for a
+redacted take-home series, and `INVALID_DIGEST`, `INVALID_ERASURE` and `INVALID_RETENTION`
+for the vault. A gate reason is not one of them: `UNASSESSED_MUST_HAVE`, `PANEL_TOO_SMALL`,
+`ARBITRATION_REQUIRED` and `UNRESOLVED_VETO` are carried in a rule trace. Neither is
+`POLICY_CONFLICT`, which comes back on a manifest check rather than being thrown.
 
 ## Tests
 
@@ -639,6 +710,22 @@ npm test
 - A stage policy is frozen with the rubric, which is the point and also the cost. Changing one
   mid-loop forks the hash, so cards filed before the change and cards filed after it no longer
   aggregate together, and the loop that was already running has to be read on the old rubric.
+- The redaction takes the envelope, not the work. `From:`, the two identity trailers, `Date:`
+  and signature blocks are the signals it can name; an author name in a commit message, a
+  licence header, a fixture or a `package.json` is left where it is, which is what the deny-list
+  scan is for.
+- The deny list is only what you declared. The scan knows no name the caller did not list, so a
+  nickname, a second address, a transliteration or a GitHub handle nobody wrote down passes
+  through — and a token short enough to occur in ordinary words will throw on every series.
+- A pseudonym is linkage, deliberately. The same key maps the same person to the same
+  `candidate-…` in every series it redacts, which is what lets two take-homes be read as one
+  author; a key reused across loops lets them be joined up outside the loop too.
+- An identity with no address is keyed on the name it was written with. Two spellings of one
+  person read as two people, and one shared mailbox reads as one person, because the mapping
+  sees the identity string and nothing else.
+- `identityFor` is sealed by submissions, not by permission. It takes the list of ids the caller
+  hands it, so whoever calls it can claim the panel is in; the seal is a rule of this API, as
+  everywhere else here, and the pseudonym map lives in process beside it.
 - Only must-haves wait. A competency that is not a must-have carries its spread on the agenda
   and gates nothing, so a panel split on it is discussed rather than resolved.
 - The two-rating floor is one constant for every competency. `MIN_RATINGS_PER_MUST_HAVE` is
