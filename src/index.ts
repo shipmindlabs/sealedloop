@@ -115,6 +115,14 @@ export {
   redactSeries,
 } from './takehome/redact.ts';
 export type { RedactOptions, RedactedSeries } from './takehome/redact.ts';
+export { traceDecision } from './trace.ts';
+export type {
+  CompetencyObservations,
+  DecisionTrace,
+  Observation,
+  ObservedNote,
+  Reasoned,
+} from './trace.ts';
 export { digestOf } from './vault.ts';
 export type {
   ErasedText,
